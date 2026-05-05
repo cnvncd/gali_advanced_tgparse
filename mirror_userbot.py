@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# mirror_userbot.py — v4
+# mirror_userbot.py — v5
 """
 Зеркалирование Telegram-канала.
 - Все кликабельные ссылки заменяются на MY_LINK (текст + entities + кнопки)
@@ -7,6 +7,9 @@
 - Посты < 24ч: редактирование и удаление синхронизируются с источником
 - Посты >= 24ч: игнорируются (не трогаем)
 - Редакция НИКОГДА не дублируется как новый пост
+- FIFO очередь для гарантии порядка постов
+- Синхронизация истории при старте
+- Проверка пропущенных постов
 """
 
 import os
@@ -17,6 +20,7 @@ import sqlite3
 from typing import List, Optional, Tuple, Dict
 from datetime import datetime, timezone, timedelta
 from io import BytesIO
+from collections import defaultdict
 
 from dotenv import load_dotenv
 from telethon import TelegramClient, events, Button
@@ -78,6 +82,11 @@ try:
 except Exception:
     ALBUM_DELAY = 2.0
 
+try:
+    SYNC_HISTORY_LIMIT = int(os.getenv("SYNC_HISTORY_LIMIT", "100"))
+except Exception:
+    SYNC_HISTORY_LIMIT = 100
+
 # ──────────────────────────────────────────────────────────────
 # Логирование
 # ──────────────────────────────────────────────────────────────
@@ -102,6 +111,13 @@ album_timers: Dict[int, asyncio.Task] = {}
 TARGET_ENTITY = None
 TARGET_ENTITY_ID: Optional[int] = None
 
+# FIFO очереди для каждого источника (гарантия порядка)
+message_queues: Dict[int, asyncio.Queue] = {}
+queue_workers: Dict[int, asyncio.Task] = {}
+
+# Блокировки для альбомов (чтобы следующие сообщения ждали завершения альбома)
+album_locks: Dict[int, asyncio.Event] = {}
+
 
 def init_db():
     with sqlite3.connect(DB_PATH) as c:
@@ -121,6 +137,34 @@ def init_db():
             "CREATE INDEX IF NOT EXISTS idx_src ON mappings(source_chat_id, source_msg_id)"
         )
         c.execute("CREATE INDEX IF NOT EXISTS idx_grp ON mappings(grouped_id)")
+        # Таблица для отслеживания последнего обработанного ID
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS last_processed (
+                source_chat_id TEXT PRIMARY KEY,
+                last_msg_id    INTEGER NOT NULL,
+                updated_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+
+def save_last_processed(sc, msg_id: int):
+    """Сохраняет последний обработанный ID для канала."""
+    with sqlite3.connect(DB_PATH) as c:
+        c.execute(
+            "INSERT OR REPLACE INTO last_processed (source_chat_id, last_msg_id, updated_at) "
+            "VALUES(?, ?, CURRENT_TIMESTAMP)",
+            (str(sc), msg_id),
+        )
+
+
+def get_last_processed(sc) -> Optional[int]:
+    """Возвращает последний обработанный ID для канала."""
+    with sqlite3.connect(DB_PATH) as c:
+        row = c.execute(
+            "SELECT last_msg_id FROM last_processed WHERE source_chat_id=?",
+            (str(sc),),
+        ).fetchone()
+    return int(row[0]) if row else None
 
 
 def save_mapping(sc, sm: int, tc, tm: int, gid: Optional[int]):
@@ -310,12 +354,13 @@ def media_kind(msg: Message) -> str:
         at = {type(a): a for a in doc.attributes}
         if DocumentAttributeSticker in at:
             return "sticker"
-        aud = at.get(DocumentAttributeAudio)
-        if aud:
-            return "voice" if aud.voice else "audio"
+        # Проверяем видео ДО аудио (видео-кружки могут иметь оба атрибута)
         vid = at.get(DocumentAttributeVideo)
         if vid:
             return "video_note" if vid.round_message else "video"
+        aud = at.get(DocumentAttributeAudio)
+        if aud:
+            return "voice" if aud.voice else "audio"
         if DocumentAttributeAnimated in at:
             return "gif"
         return "document"
@@ -515,6 +560,19 @@ async def process_album(client, grouped_id: int, target):
     msgs = album_cache.get(grouped_id)
     if not msgs:
         return
+    
+    # Проверяем, не добавляются ли еще сообщения
+    # Ждем немного и проверяем изменился ли размер кэша
+    initial_count = len(msgs)
+    await asyncio.sleep(0.5)
+    msgs = album_cache.get(grouped_id)
+    if not msgs:
+        return
+    if len(msgs) > initial_count:
+        # Еще приходят сообщения, не обрабатываем
+        logger.info(f"Альбом {grouped_id}: еще приходят сообщения ({initial_count} → {len(msgs)}), ждем...")
+        return
+    
     logger.info(f"Альбом {grouped_id}: {len(msgs)} частей")
     try:
         msgs.sort(key=lambda m: m.id)
@@ -567,6 +625,7 @@ async def process_album(client, grouped_id: int, target):
                 try:
                     data = await client.download_media(m, bytes)
                     if not data:
+                        logger.warning(f"Альбом: не удалось скачать {m.id}")
                         continue
                     buf = BytesIO(data)
                     suf = ext_map.get(k) or (
@@ -574,9 +633,12 @@ async def process_album(client, grouped_id: int, target):
                     )
                     buf.name = f"media{suf}"
                     bufs.append(buf)
+                    logger.info(f"Альбом: скачано {m.id} ({len(data)} bytes)")
                 except Exception as e:
                     logger.warning(f"Альбом download {m.id}: {e}")
+            
             if bufs:
+                logger.info(f"Альбом: отправка {len(bufs)} файлов группой")
                 try:
                     target_msgs = await retry(
                         lambda: client.send_file(
@@ -587,22 +649,37 @@ async def process_album(client, grouped_id: int, target):
                             buttons=buttons,
                         )
                     )
+                    logger.info(f"Альбом: успешно отправлено {len(bufs)} файлов")
                 except Exception as e:
                     logger.error(f"Альбом bytes: {e}")
+            else:
+                logger.error(f"Альбом: нет файлов для отправки")
 
         if not target_msgs:
             logger.error(f"Альбом {grouped_id} не отправлен")
+            # Сохраняем last_processed для всех сообщений альбома, чтобы не зависнуть
+            for sm in msgs:
+                save_last_processed(sm.chat_id, sm.id)
             return
 
         tgt_list = target_msgs if isinstance(target_msgs, list) else [target_msgs]
         for i, sm in enumerate(msgs):
             tid = tgt_list[i].id if i < len(tgt_list) else tgt_list[-1].id
             save_mapping(sm.chat_id, sm.id, tgt_id, tid, grouped_id)
+            # Сохраняем last_processed для каждого сообщения альбома
+            save_last_processed(sm.chat_id, sm.id)
         logger.info(f"Альбом {grouped_id} → {len(tgt_list)} сообщений")
+        
+        # Очищаем кэш и таймер только после успешной отправки
+        album_cache.pop(grouped_id, None)
+        album_timers.pop(grouped_id, None)
 
     except Exception as e:
         logger.exception(f"process_album {grouped_id}: {e}")
-    finally:
+        # При ошибке тоже сохраняем last_processed и очищаем кэш
+        if msgs:
+            for sm in msgs:
+                save_last_processed(sm.chat_id, sm.id)
         album_cache.pop(grouped_id, None)
         album_timers.pop(grouped_id, None)
 
@@ -617,16 +694,37 @@ async def copy_message(client, msg: Message, target) -> Optional[Message]:
         if getattr(msg, "action", None) is not None:
             return None
 
+        chat_id = msg.chat_id
+
         # Альбом
         gid = getattr(msg, "grouped_id", None)
         if gid:
+            # Устанавливаем блокировку для этого чата
+            if chat_id not in album_locks:
+                album_locks[chat_id] = asyncio.Event()
+                album_locks[chat_id].set()  # изначально разблокирован
+            
+            # Блокируем очередь только для первой части альбома
+            is_first_in_album = gid not in album_cache
+            
+            # Добавляем сообщение в кэш альбома
             album_cache.setdefault(gid, []).append(msg)
+            
+            if is_first_in_album:
+                album_locks[chat_id].clear()
+                logger.info(f"Альбом {gid}: блокировка очереди")
+            
+            # Отменяем предыдущий таймер если есть
             if gid in album_timers:
                 album_timers[gid].cancel()
 
             async def _later():
                 await asyncio.sleep(ALBUM_DELAY)
                 await process_album(client, gid, target)
+                # Разблокируем очередь после завершения альбома
+                if chat_id in album_locks:
+                    album_locks[chat_id].set()
+                    logger.info(f"Альбом {gid}: разблокировка очереди")
 
             album_timers[gid] = asyncio.create_task(_later())
             logger.info(f"Альбом {gid}: {len(album_cache[gid])} частей")
@@ -646,6 +744,27 @@ async def copy_message(client, msg: Message, target) -> Optional[Message]:
         )
 
         out: Optional[Message] = None
+        
+        # ── Если сообщение переслано → пересылаем из источника (сохраняет forward) ────
+        if msg.forward and not need_repl and not buttons and not is_protected and kind not in ("poll", "sticker", "video_note", "voice"):
+            try:
+                logger.info(f"Пост переслан в источнике, пересылаем из источника")
+                out = await retry(
+                    lambda: client.forward_messages(
+                        entity=target,
+                        messages=msg.id,
+                        from_peer=msg.chat_id,
+                    )
+                )
+                if isinstance(out, list):
+                    out = out[0] if out else None
+                if out:
+                    save_mapping(msg.chat_id, msg.id, tgt_id, out.id, None)
+                    logger.info(f"[{kind}] {msg.chat_id}:{msg.id} → {tgt_id}:{out.id} (forwarded, сохранена информация о пересылке)")
+                return out
+            except Exception as e:
+                logger.warning(f"forward_messages: {e} → fallback to copy")
+                out = None
 
         # ── Опрос: создаём вручную ────────────────────────────────────────
         if kind == "poll":
@@ -659,11 +778,17 @@ async def copy_message(client, msg: Message, target) -> Optional[Message]:
         # ── Стикер ───────────────────────────────────────────────────────
         if kind == "sticker":
             try:
-                out = await retry(lambda: msg.copy_to(target))
+                out = await retry(
+                    lambda: client.send_file(
+                        entity=target,
+                        file=msg.media,
+                    )
+                )
             except Exception as e:
-                logger.warning(f"[sticker] copy_to: {e}")
+                logger.warning(f"[sticker] send_file: {e}")
             if out:
                 save_mapping(msg.chat_id, msg.id, tgt_id, out.id, None)
+                logger.info(f"[sticker] {msg.id} → {out.id}")
             return out
 
         # ── video_note / voice: только через media-ссылку ────────────────
@@ -733,11 +858,139 @@ async def copy_message(client, msg: Message, target) -> Optional[Message]:
         if out:
             save_mapping(msg.chat_id, msg.id, tgt_id, out.id, None)
             logger.info(f"[{kind}] {msg.chat_id}:{msg.id} → {tgt_id}:{out.id}")
+        else:
+            logger.warning(f"[{kind}] {msg.chat_id}:{msg.id} → FAILED (неподдерживаемый тип или ошибка)")
         return out
 
     except Exception as e:
         logger.exception(f"copy_message: {e}")
         return None
+
+
+# ──────────────────────────────────────────────────────────────
+# FIFO очередь для гарантии порядка
+# ──────────────────────────────────────────────────────────────
+
+
+async def queue_worker(client, chat_id: int, queue: asyncio.Queue):
+    """Обработчик очереди для одного канала. Гарантирует последовательность."""
+    logger.info(f"Queue worker started for chat {chat_id}")
+    while True:
+        try:
+            event_type, event = await queue.get()
+            try:
+                if event_type == "new":
+                    await handle_new(client, event)
+                elif event_type == "edit":
+                    await handle_edit(client, event)
+                elif event_type == "delete":
+                    await handle_delete(client, event)
+            except Exception as e:
+                logger.exception(f"queue_worker error: {e}")
+            finally:
+                queue.task_done()
+        except Exception as e:
+            logger.exception(f"queue_worker fatal: {e}")
+            await asyncio.sleep(1)
+
+
+async def enqueue_event(event_type: str, event, chat_id: int):
+    """Добавляет событие в очередь для гарантии порядка."""
+    if chat_id not in message_queues:
+        logger.warning(f"Queue not found for chat {chat_id}")
+        return
+    await message_queues[chat_id].put((event_type, event))
+
+
+# ──────────────────────────────────────────────────────────────
+# Синхронизация истории
+# ──────────────────────────────────────────────────────────────
+
+
+async def sync_history(client, source_chat):
+    """
+    Синхронизирует историю канала при старте.
+    Проверяет пропущенные посты и копирует их в правильном порядке.
+    """
+    try:
+        chat_id = source_chat.id if hasattr(source_chat, 'id') else source_chat
+        logger.info(f"Синхронизация истории для {chat_id}...")
+        
+        # Проверяем last_processed для обоих форматов ID
+        last_processed = get_last_processed(chat_id)
+        
+        # Также проверяем полный формат ID канала
+        from telethon.utils import get_peer_id
+        from telethon.tl.types import PeerChannel
+        full_id = get_peer_id(PeerChannel(chat_id))
+        last_processed_full = get_last_processed(full_id)
+        
+        # Используем максимальный из двух
+        if last_processed_full and (not last_processed or last_processed_full > last_processed):
+            last_processed = last_processed_full
+            chat_id = full_id  # используем полный ID для консистентности
+        
+        logger.info(f"Последний обработанный ID: {last_processed}")
+        
+        # Получаем последние сообщения из канала
+        messages = []
+        async for msg in client.iter_messages(source_chat, limit=SYNC_HISTORY_LIMIT):
+            if getattr(msg, "action", None) is not None:
+                continue
+            messages.append(msg)
+        
+        if not messages:
+            logger.info(f"Нет сообщений для синхронизации в {chat_id}")
+            return
+        
+        # Сортируем по ID (от старых к новым)
+        messages.sort(key=lambda m: m.id)
+        
+        # Фильтруем только новые сообщения
+        if last_processed:
+            messages = [m for m in messages if m.id > last_processed]
+        
+        if not messages:
+            logger.info(f"Все сообщения уже синхронизированы в {chat_id}")
+            return
+        
+        logger.info(f"Найдено {len(messages)} новых сообщений для синхронизации")
+        
+        # Копируем в правильном порядке
+        for msg in messages:
+            # Проверяем, не был ли уже скопирован
+            if get_mapping(chat_id, msg.id):
+                logger.info(f"Сообщение {msg.id} уже скопировано, пропускаем")
+                save_last_processed(chat_id, msg.id)
+                continue
+            
+            # Проверяем, является ли частью альбома
+            gid = getattr(msg, "grouped_id", None)
+            
+            logger.info(f"Синхронизация {chat_id}:{msg.id}")
+            try:
+                r = await copy_message(client, msg, TARGET_ENTITY or TARGET_CHAT_ID)
+                if gid:
+                    # Для альбомов last_processed сохранится в process_album()
+                    logger.info(f"  → часть альбома {gid}, обработка отложена")
+                elif r:
+                    logger.info(f"  → {TARGET_CHANNEL}:{r.id}")
+                    save_last_processed(chat_id, msg.id)
+                else:
+                    logger.warning(f"  → не удалось скопировать (возможно неподдерживаемый тип)")
+                    save_last_processed(chat_id, msg.id)
+                # Небольшая задержка чтобы не словить FloodWait
+                await asyncio.sleep(0.5)
+            except Exception as e:
+                logger.error(f"Ошибка синхронизации {msg.id}: {e}")
+                # Сохраняем и продолжаем со следующим
+                save_last_processed(chat_id, msg.id)
+                continue
+        
+        logger.info(f"Синхронизация истории завершена для {chat_id}")
+        
+    except Exception as e:
+        logger.exception(f"sync_history error: {e}")
 
 
 # ──────────────────────────────────────────────────────────────
@@ -750,13 +1003,34 @@ async def handle_new(client, event):
     if getattr(msg, "action", None) is not None:
         return
     chat = await msg.get_chat()
-    logger.info(f"NEW {getattr(chat, 'id', '')}:{msg.id}")
+    chat_id = msg.chat_id
+    
+    # Проверяем, является ли сообщение частью альбома
+    gid = getattr(msg, "grouped_id", None)
+    
+    # Если это НЕ альбом, ждем завершения предыдущего альбома
+    if not gid and chat_id in album_locks:
+        logger.info(f"NEW {chat_id}:{msg.id} - ждем завершения альбома")
+        await album_locks[chat_id].wait()
+    
+    logger.info(f"NEW {chat_id}:{msg.id}")
     try:
         r = await copy_message(client, msg, TARGET_ENTITY or TARGET_CHAT_ID)
-        if r:
+        
+        if gid:
+            # Для альбомов copy_message возвращает None, но это нормально
+            # last_processed будет сохранен в process_album()
+            logger.info(f"  → часть альбома {gid}, обработка отложена")
+        elif r:
             logger.info(f"  → {TARGET_CHANNEL}:{r.id}")
+            save_last_processed(chat_id, msg.id)
+        else:
+            logger.warning(f"  → не удалось скопировать (возможно неподдерживаемый тип)")
+            save_last_processed(chat_id, msg.id)
     except Exception as e:
         logger.exception(f"handle_new: {e}")
+        # Даже при ошибке сохраняем, чтобы двигаться дальше
+        save_last_processed(chat_id, msg.id)
 
 
 async def handle_edit(client, event):
@@ -897,17 +1171,57 @@ async def main():
         except Exception as e:
             logger.warning(f"get_entity({ident}): {e}")
 
+    # Получаем entity для всех источников и создаём очереди
+    source_entities = []
+    for src in SOURCE_CHANNELS:
+        try:
+            entity = await client.get_entity(src)
+            chat_id = entity.id
+            source_entities.append(entity)
+            
+            # Создаём очередь и воркер для каждого канала
+            # Используем оба формата ID (короткий и полный с -100)
+            message_queues[chat_id] = asyncio.Queue()
+            queue_workers[chat_id] = asyncio.create_task(
+                queue_worker(client, chat_id, message_queues[chat_id])
+            )
+            logger.info(f"Очередь создана для {chat_id}")
+            
+            # Также создаем очередь для полного формата ID канала (-100...)
+            # Telegram использует разные форматы в разных контекстах
+            from telethon.utils import get_peer_id
+            from telethon.tl.types import PeerChannel
+            if hasattr(entity, 'id'):
+                # Для каналов создаем также очередь с полным ID
+                full_id = get_peer_id(PeerChannel(entity.id))
+                if full_id != chat_id:
+                    message_queues[full_id] = message_queues[chat_id]
+                    logger.info(f"Очередь также доступна для {full_id}")
+        except Exception as e:
+            logger.error(f"Не удалось получить entity для {src}: {e}")
+
+    # Синхронизация истории для всех источников
+    logger.info("Начинаем синхронизацию истории...")
+    for entity in source_entities:
+        await sync_history(client, entity)
+    logger.info("Синхронизация истории завершена")
+
+    # Обработчики событий - добавляем в очередь вместо прямого вызова
     @client.on(events.NewMessage(chats=SOURCE_CHANNELS))
     async def _new(ev):
-        asyncio.create_task(handle_new(client, ev))
+        chat_id = ev.message.chat_id
+        await enqueue_event("new", ev, chat_id)
 
     @client.on(events.MessageEdited(chats=SOURCE_CHANNELS))
     async def _edit(ev):
-        asyncio.create_task(handle_edit(client, ev))
+        chat_id = ev.message.chat_id
+        await enqueue_event("edit", ev, chat_id)
 
     @client.on(events.MessageDeleted(chats=SOURCE_CHANNELS))
     async def _del(ev):
-        asyncio.create_task(handle_delete(client, ev))
+        chat_id = ev.chat_id
+        if chat_id:
+            await enqueue_event("delete", ev, chat_id)
 
     logger.info(f"Слушаю: {SOURCE_CHANNELS} → {TARGET_CHANNEL}")
     await client.run_until_disconnected()
