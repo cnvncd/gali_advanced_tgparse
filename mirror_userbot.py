@@ -1043,15 +1043,59 @@ async def handle_edit(client, event):
             logger.info(f"  возраст {age:.1f}ч >= 24ч → пропускаем")
             return
 
-        # Пост < 24ч — синхронизируем
-        logger.info(f"  возраст {age:.1f}ч < 24ч → синхронизируем")
+        # Пост < 24ч — проверяем что изменилось
+        logger.info(f"  возраст {age:.1f}ч < 24ч → проверяем изменения")
         mapping = get_mapping(chat_id, msg.id)
         tgt_chat, tgt_mid = mapping
         tgt = TARGET_ENTITY or tgt_chat
+        
+        # Проверяем что действительно изменилось
+        # Если это только view count / reactions - игнорируем
+        if not hasattr(event, 'original_update'):
+            logger.info(f"  нет информации об изменениях → игнорируем")
+            return
+
+        # Если изменилось медиа - пересоздаем
+        # Проверяем через edit_date - если он изменился, значит был реальный edit
+        if msg.edit_date:
+            # Получаем оригинальное сообщение для сравнения
+            try:
+                original_msg = await client.get_messages(tgt, ids=tgt_mid)
+                if not original_msg:
+                    logger.info(f"  не найдено оригинальное сообщение → игнорируем")
+                    return
+                
+                # Сравниваем текст
+                original_text = original_msg.message or ""
+                new_text = msg.message or ""
+                
+                # Сравниваем медиа (по типу и размеру)
+                original_has_media = bool(original_msg.media)
+                new_has_media = bool(msg.media)
+                
+                if original_has_media != new_has_media:
+                    # Медиа добавлено или удалено
+                    logger.info(f"  медиа изменилось (добавлено/удалено) → пересоздаём")
+                    try:
+                        await client.delete_messages(entity=tgt, message_ids=tgt_mid)
+                    except Exception as e:
+                        logger.warning(f"  delete old: {e}")
+                    del_mapping(chat_id, msg.id)
+                    r = await copy_message(client, msg, TARGET_ENTITY or TARGET_CHAT_ID)
+                    logger.info(f"  пересоздано → {r.id if r else 'FAIL'}")
+                    return
+                
+                if original_text == new_text and original_has_media == new_has_media:
+                    # Ничего не изменилось (только view count / reactions)
+                    logger.info(f"  контент не изменился → игнорируем")
+                    return
+                    
+            except Exception as e:
+                logger.warning(f"  ошибка при сравнении: {e} → обновляем на всякий случай")
 
         if msg.media:
-            # Медиа изменилось — удаляем старое, отправляем новое
-            logger.info(f"  медиа изменилось → удаляем {tgt_mid} и пересоздаём")
+            # Медиа есть - пересоздаем (на всякий случай)
+            logger.info(f"  есть медиа → пересоздаём")
             try:
                 await client.delete_messages(entity=tgt, message_ids=tgt_mid)
             except Exception as e:
