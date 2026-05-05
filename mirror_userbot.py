@@ -805,27 +805,6 @@ async def copy_message(client, msg: Message, target) -> Optional[Message]:
                 logger.info(f"[{kind}] {msg.id} → {out.id}")
             return out
 
-        # ── Не-защищённый: copy_to ────────────────────────────────────────
-        if not is_protected:
-            try:
-                out = await retry(lambda: msg.copy_to(target))
-                if out and (need_repl or buttons):
-                    nt = replace_links(raw_text)
-                    ne = sanitize_entities(ents, nt)
-                    try:
-                        await client.edit_message(
-                            entity=target,
-                            message=out.id,
-                            text=nt or (None if msg.media else " "),
-                            formatting_entities=ne,
-                            buttons=buttons,
-                        )
-                    except Exception as e:
-                        logger.warning(f"edit после copy_to: {e}")
-            except Exception as e:
-                logger.warning(f"copy_to ({kind}): {e} → fallback")
-                out = None
-
         # ── Fallback ─────────────────────────────────────────────────────
         if not out:
             cap = replace_links(raw_text) if raw_text else None
